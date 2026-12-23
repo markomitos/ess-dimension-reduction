@@ -1,0 +1,429 @@
+---
+title: "The Structure of Human Values in ESS Round 11: Methodological Choices vs. Substance"
+author: "Marko Mitošević"
+date: "`r Sys.Date()`"
+subtitle: "https://github.com/markomitos/ess-dimension-reduction"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+---
+
+```{r install, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.width = 9, fig.height = 6)
+
+library(tidyverse)
+library(factoextra)   
+library(psych)        
+library(gridExtra)    
+library(cluster)      
+library(smacof)       
+library(vegan)
+
+```
+
+## Introduction
+
+The European Social Survey (ESS) measures human values with the 21-item Portrait Values Questionnaire (PVQ-21). Each item describes a person, and the respondent says how much that person is like them on a scale from 1 (very much like me) to 6 (not like me at all). Schwartz's theory arranges the ten values the items measure in a circle, with two higher-order axes: Openness to Change against Conservation, and Self-Transcendence against Self-Enhancement.
+
+This report asks whether that structure appears in a random sample of three ESS Round 11 countries, and how much of what we see depends on preprocessing and on the choice of reduction method. I compare PCA with non-metric MDS, each run on z-scored and on within-person centered (ipsatized) data, locate the respondents whose positions depend most on those choices, and check the result against an item-level MDS, which is how Schwartz's circle is usually drawn.
+
+## Data Loading and Sampling
+
+Respondents with any missing value on the 21 items are dropped before sampling, so every sampled respondent has a complete profile and the three countries are drawn only from those with at least 300 complete cases. The survey weights are read in for reference only. Weighting matters for population estimates, but here the unit of analysis is the individual respondent so all analyses are unweighted.
+
+```{r data}
+# 21 ESS Round 11 Schwartz Human Value (PVQ-21) items
+
+set.seed(499471)
+pvq_items <- c(
+  "ipcrtiva", "impricha", "ipeqopta", "ipshabta", "impsafea", "impdiffa",
+  "ipfrulea", "ipudrsta", "ipmodsta", "ipgdtima", "impfreea", "iphlppla",
+  "ipsucesa", "ipstrgva", "ipadvnta", "ipbhprpa", "iprspota", "iplylfra",
+  "impenva",  "imptrada", "impfuna"
+)
+
+# Item -> Schwartz basic value -> higher-order dimension
+value_map <- tribble(
+  ~item,      ~value,           ~dimension,
+  "ipcrtiva", "Self-direction", "Openness",
+  "impfreea", "Self-direction", "Openness",
+  "impdiffa", "Stimulation",    "Openness",
+  "ipadvnta", "Stimulation",    "Openness",
+  "ipgdtima", "Hedonism",       "Openness",
+  "impfuna",  "Hedonism",       "Openness",
+  "ipshabta", "Achievement",    "Self-Enhancement",
+  "ipsucesa", "Achievement",    "Self-Enhancement",
+  "impricha", "Power",          "Self-Enhancement",
+  "iprspota", "Power",          "Self-Enhancement",
+  "impsafea", "Security",       "Conservation",
+  "ipstrgva", "Security",       "Conservation",
+  "ipfrulea", "Conformity",     "Conservation",
+  "ipbhprpa", "Conformity",     "Conservation",
+  "ipmodsta", "Tradition",      "Conservation",
+  "imptrada", "Tradition",      "Conservation",
+  "ipeqopta", "Universalism",   "Self-Transcendence",
+  "ipudrsta", "Universalism",   "Self-Transcendence",
+  "impenva",  "Universalism",   "Self-Transcendence",
+  "iphlppla", "Benevolence",    "Self-Transcendence",
+  "iplylfra", "Benevolence",    "Self-Transcendence"
+)
+
+ess_raw <- read_csv("data/ESS11e04_3/ESS11e04_3.csv", show_col_types = FALSE)
+
+# Remove missing codes (66, 77, 88, 99) so only real data is kept
+ess_clean <- ess_raw |>
+  select(idno, cntry, any_of(c("anweight", "pspwght", "dweight")), all_of(pvq_items)) |>
+  mutate(across(all_of(pvq_items), ~ ifelse(.x %in% 1:6, as.numeric(.x), NA_real_)))
+
+
+complete_df <- ess_clean |> drop_na(all_of(pvq_items))
+
+eligible_countries <- complete_df |>
+  count(cntry) |>
+  filter(n >= 300) |>
+  pull(cntry)
+
+selected_countries <- sample(eligible_countries, size = 3, replace = FALSE)
+selected_countries
+
+sample_df <- complete_df |>
+  filter(cntry %in% selected_countries) |>
+  group_by(cntry) |>
+  slice_sample(n = 300) |>
+  ungroup() |>
+  mutate(obs_id = row_number())
+
+```
+
+The draw gave Bulgaria (BG), Norway (NO) and Spain (ES).
+
+## Exploration
+
+The scale is reversed so that a higher number means "more like me", which makes loadings and country means easier to read. Two response-style statistics are computed for each person: their mean over the 21 items, a simple measure of acquiescence (the tendency to agree with every portrait), and their standard deviation, which is zero for someone who gave the same answer to every item (a straightliner). Straightliners carry no information about relative value priorities and become all-zero rows once ipsatized, so they are removed.
+
+```{r exploration}
+
+# Reverse-coded matrix: higher = "more like me" (6 = very much like me, 1 = not like me at all)
+X_rev <- sample_df |>
+  select(all_of(pvq_items)) |>
+  mutate(across(everything(), ~ 7 - .x)) |>
+  as.matrix()
+
+# Per-country item means (compact alternative to full describeBy output)
+item_means <- sample_df |>
+  select(cntry, all_of(pvq_items)) |>
+  mutate(across(all_of(pvq_items), ~ 7 - .x)) |>
+  group_by(cntry) |>
+  summarise(across(everything(), mean)) |>
+  pivot_longer(-cntry, names_to = "item", values_to = "mean") |>
+  pivot_wider(names_from = cntry, values_from = mean) |>
+  mutate(across(where(is.numeric), ~ round(.x, 2)))
+item_means
+
+# Response-style diagnostics
+resp_style <- tibble(
+  obs_id = sample_df$obs_id,
+  idno   = sample_df$idno,
+  cntry  = sample_df$cntry,
+  person_mean = rowMeans(X_rev),
+  person_sd   = apply(X_rev, 1, sd),
+  is_straightliner = person_sd == 0,
+  prop_mid = rowMeans(X_rev == 3 | X_rev == 4)
+)
+
+# Straightliners (same answer on all 21 items) become all-zero rows after
+# ipsatization, so they are excluded from the analyses below.
+resp_style |> count(cntry, is_straightliner)
+
+keep <- !resp_style$is_straightliner
+sample_df  <- sample_df[keep, ]
+X_rev      <- X_rev[keep, ]
+resp_style <- resp_style[keep, ]
+nrow(sample_df)
+
+# Country differences in scale use
+resp_style |>
+  group_by(cntry) |>
+  summarise(mean_of_person_means = mean(person_mean),
+            mean_person_sd = mean(person_sd),
+            mean_prop_mid = mean(prop_mid))
+```
+
+## PCA
+
+Two preprocessing routes are compared. The z-scored route standardizes each item across respondents, the default for PCA on a correlation matrix. The ipsatized route first subtracts each respondent's own mean from their 21 answers, which is Schwartz's recommended correction: it removes the general tendency to agree or disagree with every portrait, so only relative priorities remain. The ipsatized PCA is run on the covariance matrix, because the items are already on one scale and standardizing again would discard the differences in item spread that survive centering. A varimax rotation of the two-component ipsatized solution is reported because the theory predicts two interpretable axes, and rotation makes the item-to-axis assignment easier to read than the unrotated components.
+
+```{r pca}
+# Preprocessing variants
+X_ips <- t(scale(t(X_rev), center = TRUE, scale = FALSE))  # Within-person centered (ipsatized)
+
+# PCA via stats::prcomp (class toolkit)
+pca_cor <- prcomp(X_rev, center = TRUE, scale. = TRUE)     # Reverse-coded, z-scored
+pca_ips <- prcomp(X_ips, center = TRUE, scale. = FALSE)    # Ipsatized
+
+# Scree plots side by side
+p1 <- fviz_eig(pca_cor, addlabels = TRUE, main = "Z-scored PCA")
+p2 <- fviz_eig(pca_ips, addlabels = TRUE, main = "Ipsatized PCA")
+grid.arrange(p1, p2, ncol = 2)
+
+# Variable loading maps
+v1 <- fviz_pca_var(pca_cor, col.var = "contrib", repel = TRUE, title = "Z-scored Loadings")
+v2 <- fviz_pca_var(pca_ips, col.var = "contrib", repel = TRUE, title = "Ipsatized Loadings")
+grid.arrange(v1, v2, ncol = 2)
+
+# Rotated PCA. psych::principal warns that the ipsatized correlation matrix is
+# not positive definite: expected, since each person's 21 centered items sum to
+# zero (rank 20). The loadings are unaffected.
+pca_rot_ips <- psych::principal(X_ips, nfactors = 2, rotate = "varimax")
+print(pca_rot_ips$loadings, cutoff = 0.3)
+
+# How well does PC1 of the z-scored solution track acquiescence?
+cor(pca_cor$x[, 1], resp_style$person_mean)
+cor(pca_ips$x[, 1], resp_style$person_mean)
+```
+
+## MDS
+
+Non-metric (ordinal) MDS is the alternative method. It only tries to preserve the rank order of the pairwise distances, so it is less sensitive than PCA to the linear, equal-interval assumption that a six-point rating scale does not really satisfy. Euclidean distances are computed on the same two matrices as the PCA (z-scored and ipsatized), so any difference between PCA and MDS comes from the method, not from the input. Two dimensions are used throughout because the theory predicts two higher-order axes and because the maps have to be compared with each other.
+
+Quality is measured in the same way for all four representations: the Pearson correlation between the original pairwise distances and the distances in the 2D map. Kruskal's Stress-1 is reported for the MDS solutions as well. Agreement between representations is measured with a Procrustes fit (after rotation, scaling and translation) and, for the two distance matrices, a Mantel correlation.
+
+```{r mds, cache=TRUE, dependson=c("data", "exploration", "pca")}
+# Distance matrices
+dist_cor <- daisy(scale(X_rev), metric = "euclidean")
+dist_ips <- daisy(X_ips, metric = "euclidean")
+
+# Non-metric MDS (smacof)
+nmds_cor <- smacof::mds(dist_cor, ndim = 2, type = "ordinal")
+nmds_ips <- smacof::mds(dist_ips, ndim = 2, type = "ordinal")
+
+# Common quality metric: Pearson r(original distances, 2D embedding distances)
+dist_r <- function(d_orig, coords_2d) {
+  cor(as.vector(d_orig), as.vector(dist(coords_2d)), method = "pearson")
+}
+
+quality_tbl <- tibble(
+  Method = c("PCA (z-scored)", "PCA (ipsatized)", "nMDS (z-scored)", "nMDS (ipsatized)"),
+  Distance_r = c(
+    dist_r(dist_cor, pca_cor$x[, 1:2]),
+    dist_r(dist_ips, pca_ips$x[, 1:2]),
+    dist_r(dist_cor, nmds_cor$conf),
+    dist_r(dist_ips, nmds_ips$conf)
+  ),
+  Stress_1 = c(NA, NA, nmds_cor$stress, nmds_ips$stress)
+)
+quality_tbl
+
+# Procrustes & Mantel agreement
+proc_r <- function(a, b) {
+  p <- vegan::procrustes(a, b, scale = TRUE)
+  sqrt(1 - p$ss / sum(scale(a, scale = FALSE)^2))
+}
+
+proc_cor_ips <- vegan::procrustes(pca_cor$x[, 1:2], pca_ips$x[, 1:2], scale = TRUE)
+mantel_res   <- vegan::mantel(dist_cor, dist_ips, permutations = 999)
+
+agreement_tbl <- tibble(
+  Comparison = c("PCA z-scored vs PCA ipsatized",
+                 "nMDS z-scored vs nMDS ipsatized",
+                 "PCA z-scored vs nMDS z-scored",
+                 "PCA ipsatized vs nMDS ipsatized"),
+  Procrustes_r = c(
+    proc_r(pca_cor$x[, 1:2], pca_ips$x[, 1:2]),
+    proc_r(nmds_cor$conf,    nmds_ips$conf),
+    proc_r(pca_cor$x[, 1:2], nmds_cor$conf),
+    proc_r(pca_ips$x[, 1:2], nmds_ips$conf)
+  )
+)
+agreement_tbl
+tibble(Mantel_r = mantel_res$statistic, Mantel_p = mantel_res$signif)
+```
+
+## Respondent Maps
+
+The four maps below show the same 897 respondents, coloured by country. The three respondents identified in the next section are marked with black triangles. The table after the plot gives the share of variance on each axis that country membership explains (eta squared from a one-way ANOVA), as a simple measure of how much substantive country difference each axis carries.
+
+```{r respondent-maps, fig.height=8}
+coords <- bind_rows(
+  tibble(rep = "PCA (z-scored)",  D1 = pca_cor$x[, 1], D2 = pca_cor$x[, 2]),
+  tibble(rep = "PCA (ipsatized)", D1 = pca_ips$x[, 1], D2 = pca_ips$x[, 2]),
+  tibble(rep = "nMDS (z-scored)",  D1 = nmds_cor$conf[, 1], D2 = nmds_cor$conf[, 2]),
+  tibble(rep = "nMDS (ipsatized)", D1 = nmds_ips$conf[, 1], D2 = nmds_ips$conf[, 2]),
+  .id = NULL
+) |>
+  mutate(obs_id = rep(sample_df$obs_id, 4),
+         cntry  = rep(sample_df$cntry, 4),
+         rep    = factor(rep, levels = c("PCA (z-scored)", "PCA (ipsatized)",
+                                         "nMDS (z-scored)", "nMDS (ipsatized)")))
+
+resids   <- residuals(proc_cor_ips)
+top3_idx <- order(resids, decreasing = TRUE)[1:3]
+top3_obs <- sample_df$obs_id[top3_idx]
+
+ggplot(coords, aes(D1, D2, colour = cntry)) +
+  geom_point(alpha = 0.45, size = 1.3) +
+  geom_point(data = filter(coords, obs_id %in% top3_obs),
+             shape = 17, size = 3.5, colour = "black") +
+  geom_text(data = filter(coords, obs_id %in% top3_obs),
+            aes(label = obs_id), colour = "black", vjust = -0.9, size = 3) +
+  facet_wrap(~ rep, scales = "free") +
+  labs(colour = "Country", x = "Dimension 1", y = "Dimension 2",
+       title = "Respondents in the four representations",
+       subtitle = "Black triangles: the three most discrepant respondents (z-scored vs ipsatized PCA)") +
+  theme_minimal()
+
+# How much of each axis is between-country variance?
+eta2 <- function(x, g) { a <- anova(lm(x ~ g)); a$`Sum Sq`[1] / sum(a$`Sum Sq`) }
+coords |>
+  group_by(rep) |>
+  summarise(eta2_D1 = eta2(D1, cntry), eta2_D2 = eta2(D2, cntry)) |>
+  mutate(across(starts_with("eta2"), ~ round(.x, 3)))
+
+# Country means on the ipsatized PCA axes
+coords |> filter(rep == "PCA (ipsatized)") |>
+  group_by(cntry) |> summarise(mean_D1 = round(mean(D1), 2), mean_D2 = round(mean(D2), 2))
+```
+
+## Discrepant Responders
+
+Discrepancy is defined as the Procrustes residual between a respondent's position in the z-scored PCA and in the ipsatized PCA, after the second map has been rotated and scaled to fit the first. The residual is the distance a person still has to move once every difference that rotation and scaling can explain has been removed. The same residuals are computed for the two nMDS maps to check whether the same people stand out when the method changes.
+
+```{r discrepant-responders}
+discrepant_df <- sample_df |>
+  slice(top3_idx) |>
+  mutate(procrustes_residual = resids[top3_idx]) |>
+  left_join(resp_style |> select(obs_id, person_mean, person_sd, prop_mid), by = "obs_id")
+
+discrepant_df |> select(obs_id, idno, cntry, procrustes_residual, person_mean, person_sd, prop_mid)
+
+# Do the same people stand out between the two nMDS maps?
+resids_nmds <- residuals(vegan::procrustes(nmds_cor$conf, nmds_ips$conf, scale = TRUE))
+rank_nmds   <- rank(-resids_nmds)
+tibble(obs_id = top3_obs,
+       rank_pca_pair  = rank(-resids)[top3_idx],
+       rank_nmds_pair = rank_nmds[top3_idx])
+sample_df$obs_id[order(resids_nmds, decreasing = TRUE)[1:3]]
+```
+
+### Original response profiles
+
+The raw answers (reverse-coded, higher = more like me) of the three respondents are shown next to the Bulgarian and total-sample item means, grouped by Schwartz value.
+
+```{r profiles, fig.height=7}
+bg_mean  <- colMeans(X_rev[sample_df$cntry == "BG", ])
+all_mean <- colMeans(X_rev)
+
+profile_tbl <- tibble(item = pvq_items,
+                      BG_mean  = round(bg_mean, 2),
+                      All_mean = round(all_mean, 2)) |>
+  bind_cols(as_tibble(t(X_rev[top3_idx, ]), .name_repair = "minimal") |> set_names(paste0("obs_", top3_obs))) |>
+  left_join(value_map, by = "item") |>
+  arrange(dimension, value) |>
+  select(dimension, value, item, everything())
+profile_tbl
+
+profile_long <- profile_tbl |>
+  pivot_longer(c(BG_mean, starts_with("obs_")), names_to = "who", values_to = "score") |>
+  mutate(item = factor(item, levels = profile_tbl$item))
+
+ggplot(profile_long, aes(item, score, group = who, colour = who)) +
+  geom_line(aes(linetype = who == "BG_mean"), linewidth = 0.8) +
+  geom_point(size = 1.8) +
+  scale_linetype_manual(values = c(`TRUE` = "dashed", `FALSE` = "solid"), guide = "none") +
+  scale_y_continuous(breaks = 1:6, limits = c(1, 6)) +
+  labs(x = NULL, y = "Reverse-coded answer (6 = very much like me)",
+       colour = NULL, title = "Raw profiles of the three discrepant respondents",
+       subtitle = "Items ordered by higher-order dimension; dashed line = Bulgarian mean") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 60, hjust = 1))
+
+# Where do they sit in the sample's acquiescence distribution?
+resp_style |>
+  mutate(pct_rank = percent_rank(person_mean)) |>
+  filter(obs_id %in% top3_obs) |>
+  select(obs_id, cntry, person_mean, pct_rank)
+```
+
+## Item-level MDS: Schwartz's circle
+
+Schwartz tests the theory with an MDS of the 21 items. The input here is one minus the correlation between items, computed on the ipsatized data so that acquiescence does not pull every item together. If the theory holds, items of the same basic value should sit next to each other and the four higher-order groups should occupy four sectors of the plane, in the order Openness, Self-Transcendence, Conservation, Self-Enhancement around the circle.
+
+```{r item-mds}
+item_cor   <- cor(X_ips)
+item_dist  <- as.dist(1 - item_cor)
+item_nmds  <- smacof::mds(item_dist, ndim = 2, type = "ordinal")
+item_nmds$stress
+
+item_coords <- as_tibble(item_nmds$conf, rownames = "item") |>
+  left_join(value_map, by = "item")
+
+ggplot(item_coords, aes(D1, D2, colour = dimension, label = paste0(item, "\n", value))) +
+  geom_point(size = 3) +
+  ggrepel::geom_text_repel(size = 2.8, show.legend = FALSE) +
+  coord_equal() +
+  labs(colour = "Higher-order dimension", x = "Dimension 1", y = "Dimension 2",
+       title = "Ordinal MDS of the 21 items (ipsatized data, distance = 1 - r)",
+       subtitle = paste0("Stress-1 = ", round(item_nmds$stress, 3))) +
+  theme_minimal()
+
+# Same map on z-scored data for comparison: stress and Procrustes agreement
+item_nmds_z <- smacof::mds(as.dist(1 - cor(X_rev)), ndim = 2, type = "ordinal")
+tibble(Stress_1_z = item_nmds_z$stress,
+       Procrustes_r_items = proc_r(item_nmds$conf, item_nmds_z$conf))
+```
+
+## Discussion and Conclusion
+
+### Methodology vs. Substance
+
+Both the values and the preprocessing shape the respondent maps, and the preprocessing decides which of the two is visible. In the z-scored PCA the first component is a scale-use axis: its scores correlate 0.993 with each respondent's mean over the 21 items. Someone who tends to say "like me" to every portrait lands at one end, someone who tends to say "not like me" at the other, whatever their value priorities. After ipsatization that correlation drops to −0.20 and the varimax-rotated two-component solution (`32.7%` cumulative variance) lines up with Schwartz's two higher-order axes:
+
+* RC1 (17.2%): *Self-Transcendence* (`iphlppla` +0.629, `ipudrsta` +0.582, `ipeqopta` +0.547, `iplylfra` +0.529, `impenva` +0.499, `ipmodsta` +0.473) against *Self-Enhancement* (`ipshabta` −0.629, `ipsucesa` −0.628, `impricha` −0.594, `iprspota` −0.511).
+* RC2 (15.5%): *Openness to Change* (`ipadvnta` +0.650, `ipgdtima` +0.577, `impfuna` +0.516, `impdiffa` +0.478, `ipcrtiva` +0.456, `impfreea` +0.426) against *Conservation* (`ipbhprpa` −0.656, `ipfrulea` −0.602, `impsafea` −0.520, `imptrada` −0.447, `ipmodsta` −0.397, `ipstrgva` −0.304).
+
+The item-level MDS gives the clearest picture. On ipsatized data the 21 items fall into four sectors with Stress-1 of 0.109, and going around the plane the order is Conservation, Self-Enhancement, Openness, Self-Transcendence, which is the order Schwartz's circle predicts. The two self-direction items sit between the Openness and Self-Transcendence sectors, where the theory also places them. The only item that crosses a sector line is `ipmodsta` (being modest), which loads on both rotated components and sits at the Conservation edge next to the Self-Transcendence items.
+
+Three Bulgarian respondents gave the same answer to all 21 items. Ipsatization turns such rows into zeros, so they were removed before the analysis, leaving 897 respondents.
+
+### Quality of the Representations
+
+With both preprocessing strategies, non-metric MDS (`smacof`) preserved the original pairwise distances better than PCA:
+
+* Z-scored: nMDS r = 0.868 (`Stress_1 = 0.228`), PCA r = 0.766.
+* Ipsatized: nMDS r = 0.863 (`Stress_1 = 0.235`), PCA r = 0.739.
+
+Kruskal's `Stress_1` values above `0.20` still count as a poor to marginal 2D fit by the usual benchmarks. Two dimensions cannot hold every pairwise relationship among 21 items for 897 respondents, which is normal for survey attitude data, and they still recover Schwartz's two main axes. The item-level map, with 21 points instead of 897, fits far better (Stress-1 0.109).
+
+The choice of method matters much less than the choice of preprocessing. Within a preprocessing route, PCA and nMDS place respondents almost identically (Procrustes r = 0.954 z-scored, 0.944 ipsatized). Across the two routes the agreement falls to 0.528 for PCA and 0.507 for nMDS, and the Mantel correlation between the two distance matrices is 0.719 (p = 0.001). Respondents keep their broad neighbourhoods, but their exact positions move once the scale-use axis is removed.
+
+Removing that axis also makes the countries more distinct. Country membership explains at most 9% of the variance on any z-scored axis, but 24% of the second ipsatized PCA axis and 19% of the second ipsatized nMDS axis. On that axis Spain sits high (mean 0.97), Norway in the middle (0.18) and Bulgaria low (−1.16). The axis loads positively on equality, creativity and trying new things and negatively on following rules, showing abilities and being rich. Scale use has already been subtracted at this point, so what separates the three countries here is their relative priorities.
+
+### Three Discrepant Respondents
+
+The three respondents with the largest Procrustes residuals between the z-scored and ipsatized PCA solutions are all from Bulgaria (`BG`):
+
+1. Respondent `76874` (BG, `obs_id = 151`, residual `9.15`): `person_mean = 2.33`, `person_sd = 1.06`, `prop_mid = 0.381`.
+2. Respondent `68019` (BG, `obs_id = 300`, residual `9.13`): `person_mean = 2.10`, `person_sd = 0.768`, `prop_mid = 0.333`.
+3. Respondent `73016` (BG, `obs_id = 216`, residual `7.01`): `person_mean = 2.57`, `person_sd = 0.926`, `prop_mid = 0.381`.
+
+Their raw profiles explain the discrepancy. All three have the lowest person means in the whole sample (percentile ranks 0.000, 0.001 and 0.002 of 897), and each of them scores below the Bulgarian mean on every one of the 21 items. In the z-scored maps they therefore sit alone at the far end of the scale-use axis, between −6.5 and −8 on the first PCA component while the rest of the sample lies between roughly −4.5 and +6. The ipsatized maps subtract each person's own mean, so that offset disappears and all three move into the middle of the cloud.
+
+What remains after ipsatization differs between them. Respondent 300 is almost flat, answering 1 to 3 on every item (`person_sd = 0.768`), so after centering there is little profile left and the person lands near the origin. Respondent 151 keeps a real pattern: 4 on following rules, tradition, having fun and being creative, but 1 on behaving properly, adventure, respect from others, loyalty to friends and caring for nature. Respondent 216 stands out on a strong government (5) and on understanding different people and making own decisions (4 each). These are substantive value differences, but they are invisible in the z-scored map, where the extreme low mean dominates everything else.
+
+The same people stand out when the method changes. Between the two nMDS maps, respondents 300 and 151 rank first and third by Procrustes residual (216 ranks eighth), so the discrepancy comes from the preprocessing, not from PCA.
+
+### Surprising Findings
+
+The three most discrepant respondents are all Bulgarian, even though Bulgaria has the highest item means on 12 of 21 items and the highest average person mean (4.49 against 4.25 for Spain and 4.05 for Norway). The sharpest distortion in the non-ipsatized data comes from extreme low-end responders inside the most acquiescent country, because their distance from their own country's typical answer is the largest in the sample.
+
+The fit metrics on their own point the wrong way. The z-scored models score slightly higher on `Distance_r` (`0.766` vs. `0.739` for PCA; `0.868` vs. `0.863` for nMDS) and slightly lower on `Stress_1` (`0.228` vs. `0.235`), yet the ipsatized representation is the one that recovers Schwartz's axes and separates the countries. The z-scored maps fit well partly because the scale-use axis is a single large source of variance that two dimensions can capture easily.
+
+I expected the country differences to shrink after ipsatization, since the Bulgarian sample agrees more with everything. They grew instead, from at most 9% to 24% explained variance on one axis. The z-scored first axis mixes country and individual scale use, which blurs the countries. Once that is removed, the differences in relative priorities show through.
+
+The item-level circle hardly depends on the preprocessing. The item MDS on z-scored data has Stress-1 of 0.108 and a Procrustes correlation of 0.978 with the ipsatized item map, while the respondent maps agree only at 0.51 to 0.53 across the same two routes. Acquiescence adds a roughly constant amount to every inter-item correlation, which barely changes the rank order of the distances that ordinal MDS uses, but it moves individual people a long way.
+
+### Conclusion
+
+For Bulgaria, Norway and Spain in ESS Round 11, the 21 Schwartz items do form the theoretical value structure. At the item level it appears under either preprocessing route. At the respondent level it appears only once ipsatization removes individual scale-use bias, and that same step is what makes the country differences in value priorities visible. Non-metric MDS keeps respondent-level distances more accurately than PCA, but the two methods agree closely; the preprocessing, not the method, is the choice that separates values from response style.
